@@ -502,13 +502,16 @@
         <form id="loginForm" autocomplete="on">
           <input class="field" id="user" name="username" type="text" placeholder="Username or email" autocomplete="username"/>
           <input class="field" id="pass" name="password" type="password" placeholder="Password" autocomplete="current-password"/>
+          <label class="now-meta" style="display:flex;gap:8px;align-items:center;margin:8px 0"><input type="checkbox" id="remember"/> Remember my username and password on this server</label>
           <div class="row">
             <button type="submit" class="primary" id="btnLogin">Log in</button>
             <span class="err" id="loginErr"></span>
           </div>
         </form>
-        <div class="row"><button type="button" id="btnLogout" class="hidden">Log out</button></div>
-        <p class="now-meta" style="margin-top:12px">Your password goes to the site once and is never saved. Only the session is kept; if it expires, log in again here.</p>
+        <p class="now-meta hidden" id="rememberedNote"></p>
+        <p class="err hidden" id="autoLoginErr"></p>
+        <div class="row"><button type="button" id="btnForget" class="hidden">Forget saved password</button><button type="button" id="btnLogout" class="hidden">Log out</button></div>
+        <p class="now-meta" style="margin-top:12px" id="loginFoot">By default your password goes to the site once and is not saved; only the session is kept. If you tick Remember, the password is stored as plain text in <code>credentials.json</code> in the config folder (readable by anyone who can open that folder) so it can log in again by itself. Log out or Forget removes it.</p>
       </section>
       <section class="card">
         <h2>Delay between downloads</h2>
@@ -522,6 +525,19 @@
         <p class="now-meta" id="delayNote" style="margin-top:12px"></p>
       </section>
     </div>
+
+    <section class="card">
+      <h2>After a restart</h2>
+      <p class="now-meta">If the container is restarted (a backup, an update) while it was running, start again by itself after a short wait. It stays stopped if you pressed Stop or Log out before the restart, and it needs a remembered login or a session that is still valid.</p>
+      <div class="row">
+        <label class="now-meta" style="display:flex;gap:8px;align-items:center"><input type="checkbox" id="asOn"/> Start by itself after</label>
+        <input class="field delay-input" id="asMin" type="number" min="0.1" max="1440" step="0.5" aria-label="Minutes"/>
+        <span class="now-meta">minutes</span>
+        <button type="button" class="primary" id="btnAutoStart">Save</button>
+        <span class="err" id="asErr"></span>
+      </div>
+      <p class="now-meta hidden" id="asNow" style="margin-top:12px"><b id="asLeft"></b> <button type="button" id="btnAsCancel">Cancel</button></p>
+    </section>
 
     <section class="card query-card">
       <h2>Search query</h2>
@@ -674,6 +690,9 @@
 
     function tick() {
       if (!data) return;
+      const left = data.autoStartAt ? new Date(data.autoStartAt).getTime() - Date.now() : 0;
+      $("asNow").classList.toggle("hidden", !(data.autoStartAt && left > 0));
+      if (data.autoStartAt && left > 0) $("asLeft").textContent = "Starting by itself in " + hms(left) + ".";
       const clock = $("clock"), label = $("clockLabel");
       if (data.holding) {
         label.textContent = "Paused";
@@ -845,7 +864,18 @@
         ? "Logged in as " + lg.user + (lg.since ? " since " + new Date(lg.since).toLocaleString() : "") + "."
         : (lg.expired ? "Your session expired. Log in again." : "Not logged in.");
       $("loginForm").classList.toggle("hidden", !!lg.loggedIn);
-      $("btnLogout").classList.toggle("hidden", !lg.loggedIn);
+      $("btnLogout").classList.toggle("hidden", !lg.loggedIn && !lg.remembered);
+      $("btnForget").classList.toggle("hidden", !lg.remembered);
+      $("rememberedNote").classList.toggle("hidden", !lg.remembered);
+      $("rememberedNote").textContent = lg.remembered ? "A login is saved for " + lg.user + ". It is used to log in again by itself when the session ends or the container restarts." : "";
+      $("autoLoginErr").classList.toggle("hidden", !(lg.remembered && lg.autoLoginError));
+      $("autoLoginErr").textContent = lg.autoLoginError ? "The saved login did not work: " + lg.autoLoginError : "";
+      if (!lg.loggedIn && lg.user && !$("user").value && document.activeElement !== $("user")) $("user").value = lg.user;
+      const as = data.autoStart || {};
+      if (document.activeElement !== $("asMin") && !editing.as) {
+        $("asOn").checked = !!as.enabled;
+        $("asMin").value = String(as.minutes ?? 2);
+      }
       if (document.activeElement !== $("delay") && !editing.delay) {
         $("delay").value = String(Math.round(((data.downloadDelaySec ?? 180) / 60) * 100) / 100);
       }
@@ -1062,12 +1092,21 @@
       $("btnLogin").disabled = true;
       $("btnLogin").textContent = "Logging in…";
       try {
-        await postJSON("/api/login", { username: $("user").value, password: $("pass").value });
+        await postJSON("/api/login", { username: $("user").value, password: $("pass").value, remember: $("remember").checked });
         $("pass").value = "";
       } catch (err) { $("loginErr").textContent = err.message; }
       $("btnLogin").disabled = false;
       $("btnLogin").textContent = "Log in";
     });
+    $("btnForget").addEventListener("click", () => postJSON("/api/login/forget", {}).catch((e) => { $("loginErr").textContent = e.message; }));
+    $("asOn").addEventListener("change", () => { editing.as = true; });
+    $("asMin").addEventListener("input", () => { editing.as = true; });
+    $("btnAutoStart").addEventListener("click", async () => {
+      $("asErr").textContent = "";
+      try { await postJSON("/api/autostart", { enabled: $("asOn").checked, minutes: Number($("asMin").value) }); editing.as = false; }
+      catch (e) { $("asErr").textContent = e.message; }
+    });
+    $("btnAsCancel").addEventListener("click", () => postJSON("/api/control", { action: "cancelAutoStart" }).catch((e) => { $("asErr").textContent = e.message; }));
     $("btnLogout").addEventListener("click", () => postJSON("/api/logout", {}).catch((e) => { $("loginErr").textContent = e.message; }));
     $("delay").addEventListener("input", () => { editing.delay = true; });
     $("btnDelay").addEventListener("click", async () => {

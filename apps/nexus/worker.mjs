@@ -178,6 +178,11 @@ let resume = null; // { query, page }
 let startPageOnce = 0;
 let lastDownloadEnd = 0;
 let loginBusy = false;
+// "After a restart": start by itself a few minutes after the container comes up, but only if
+// it was running when it went down (Stop, Log out and a login failure all say it should not).
+const autoStart = { enabled: envNum("AUTO_START_MINUTES", 2) > 0, minutes: envNum("AUTO_START_MINUTES", 2) || 2 };
+let runWanted = false;
+let autoStartTimer = null;
 let runNow = false;
 let shuttingDown = false;
 let wantQueue = [];
@@ -353,7 +358,8 @@ function sync() {
   status.resume = resume;
   status.startPageOnce = startPageOnce;
   status.downloadDelaySec = downloadDelaySec;
-  status.login = { loggedIn: session.loggedIn, expired: session.expired, user: session.user, since: session.at };
+  status.login = { loggedIn: session.loggedIn, expired: session.expired, user: session.user || creds?.username || "", since: session.at, remembered: !!creds, autoLoginError };
+  status.autoStart = { enabled: autoStart.enabled, minutes: autoStart.minutes };
   status.tagsInput = liveTags;
   status.tags = liveTags ? withSafety(liveTags) : "";
   status.chips = liveChips;
@@ -368,7 +374,7 @@ async function saveLive() {
   sync();
   try {
     await mkdir(dirname(livePath), { recursive: true });
-    await writeFile(livePath, JSON.stringify({ chips: liveChips, pageLimit, wantQueue, downloadDelaySec, resume, startPageOnce }, null, 2) + "\n");
+    await writeFile(livePath, JSON.stringify({ chips: liveChips, pageLimit, wantQueue, downloadDelaySec, resume, startPageOnce, autoStart, runWanted }, null, 2) + "\n");
   } catch (err) {
     log("warn", `could not save nexus.json: ${err instanceof Error ? err.message : err}`);
   }
@@ -387,6 +393,11 @@ function loadLive() {
     if (typeof j.downloadDelaySec === "number" && j.downloadDelaySec >= 0 && j.downloadDelaySec <= 86400) downloadDelaySec = Math.round(j.downloadDelaySec);
     if (j.resume && typeof j.resume.query === "string" && Number.isInteger(j.resume.page) && j.resume.page > 0) resume = { query: j.resume.query, page: j.resume.page };
     if (Number.isInteger(j.startPageOnce) && j.startPageOnce > 0 && j.startPageOnce <= 100000) startPageOnce = j.startPageOnce;
+    if (j.autoStart && typeof j.autoStart.enabled === "boolean" && Number.isFinite(j.autoStart.minutes) && j.autoStart.minutes > 0 && j.autoStart.minutes <= 1440) {
+      autoStart.enabled = j.autoStart.enabled;
+      autoStart.minutes = j.autoStart.minutes;
+    }
+    runWanted = j.runWanted === true;
     if (Array.isArray(j.wantQueue)) wantQueue = j.wantQueue.map(Number).filter((n) => Number.isInteger(n) && n > 0);
   } catch { /* first boot */ }
   sync();
@@ -426,6 +437,94 @@ const session = { loggedIn: false, expired: false, user: "", at: null, cookies: 
 let sessionSaveTimer = null;
 
 const LOGIN_HELP = "Log in again from the Login box on the dashboard.";
+
+// ---- Remembered login. Only exists if "Remember my username and password" was ticked.
+// The site needs the real password to log in again, so it is kept as plain text in this one
+// file (mode 600) in the config folder. Logging out, or "Forget saved password", deletes it.
+const credsPath = join(dirname(cfg.downloadme), "credentials.json");
+let creds = null; // { username, password }
+let autoLoginError = "";
+let autoLoginFailedAt = 0;
+
+function loadCreds() {
+  try {
+    const j = JSON.parse(readFileSync(credsPath, "utf8"));
+    if (j && typeof j.username === "string" && typeof j.password === "string" && j.username && j.password) creds = { username: j.username, password: j.password };
+  } catch { /* nothing remembered */ }
+}
+
+async function saveCreds(username, password) {
+  creds = { username, password };
+  autoLoginError = "";
+  try {
+    await mkdir(dirname(credsPath), { recursive: true });
+    await writeFile(credsPath, JSON.stringify(creds) + "\n", { mode: 0o600 });
+    await chmod(credsPath, 0o600).catch(() => {});
+    log("info", `Saved the login for ${username} (credentials.json in the config folder)`);
+  } catch (err) {
+    log("warn", `could not save credentials.json: ${err instanceof Error ? err.message : err}`);
+  }
+}
+
+async function forgetCreds() {
+  const had = !!creds;
+  creds = null;
+  autoLoginError = "";
+  await rm(credsPath, { force: true }).catch(() => {});
+  if (had) log("info", "Forgot the saved username and password");
+}
+
+// Log in again with the remembered login when the session is missing or has expired.
+async function ensureLogin(why) {
+  if (cfg.dry || session.loggedIn) return true;
+  if (!creds || loginBusy) return false;
+  if (Date.now() - autoLoginFailedAt < 10 * 60_000) return false; // do not hammer the site after a failure
+  loginBusy = true;
+  try {
+    log("info", `Logging in as ${creds.username} with the saved login (${why})`);
+    await siteLogin(creds.username, creds.password);
+    authFailed = false;
+    autoLoginError = "";
+    return true;
+  } catch (err) {
+    autoLoginError = err instanceof Error ? err.message : String(err);
+    autoLoginFailedAt = Date.now();
+    log("error", `The saved login did not work: ${autoLoginError}`);
+    return false;
+  } finally {
+    loginBusy = false;
+  }
+}
+
+function clearAutoStart() {
+  clearTimeout(autoStartTimer);
+  autoStartTimer = null;
+  status.autoStartAt = null;
+}
+
+function scheduleAutoStart() {
+  clearAutoStart();
+  if (!autoStart.enabled || !runWanted || shuttingDown) return;
+  const ms = Math.round(autoStart.minutes * 60_000);
+  status.autoStartAt = new Date(Date.now() + ms).toISOString();
+  log("info", `It was running when it stopped, so it will start by itself in ${fmtDuration(ms)}. Press Start to go now, or Stop / Cancel to stay stopped.`);
+  autoStartTimer = setTimeout(async () => {
+    autoStartTimer = null;
+    status.autoStartAt = null;
+    if (shuttingDown || !paused) return; // already started by hand
+    if (!cfg.dry && !session.loggedIn && !(await ensureLogin("start after restart"))) {
+      log("warn", "Not starting by itself: not logged in. Log in, then press Start.");
+      return;
+    }
+    if (shuttingDown || !paused) return;
+    log("info", "Starting by itself after the restart");
+    softPause = false;
+    paused = false;
+    runNow = true;
+    queueArmed = true;
+    wake();
+  }, ms);
+}
 
 function loadSession() {
   try {
@@ -1396,8 +1495,12 @@ async function takeOne(id, have, skip, opts = {}) {
       status.message = "Stopped";
       return "cancelled";
     }
-    status.failedThisCycle += 1;
     const title = describeError(err);
+    if (/^LOGIN REQUIRED/.test(title) && creds && !opts.relogin) {
+      expireSession("the site did not accept the saved login");
+      if (await ensureLogin("the session expired")) return await takeOne(id, have, skip, { ...opts, relogin: true });
+    }
+    status.failedThisCycle += 1;
     if (/^LOGIN REQUIRED/.test(title)) {
       authFailed = true;
       expireSession("the site did not accept the saved login");
@@ -1765,7 +1868,12 @@ function startServer(port) {
           log("info", "Pause requested: finishing the current book first");
         } else if (action === "release") {
           softPause = false;
+        } else if (action === "cancelAutoStart") {
+          clearAutoStart();
+          log("info", "Starting by itself was cancelled this time");
         } else if (action === "stop" || action === "pause") {
+          runWanted = false;
+          clearAutoStart();
           softPause = false;
           paused = true;
           runNow = false;
@@ -1778,6 +1886,8 @@ function startServer(port) {
           wake();
         } else if (action === "start" || action === "run") {
           if (!session.loggedIn && !cfg.dry) return json(res, 400, { error: "Log in first, then press Start." });
+          runWanted = true;
+          clearAutoStart();
           softPause = false;
           paused = false;
           runNow = true;
@@ -1848,6 +1958,8 @@ function startServer(port) {
           log("info", `Logging in as ${username}`);
           await siteLogin(username, password);
           authFailed = false;
+          if (body.remember === true) await saveCreds(username, password);
+          else if (creds) await forgetCreds();
           json(res, 200, snapshot());
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);
@@ -1859,8 +1971,28 @@ function startServer(port) {
       }).catch((err) => json(res, 400, { error: err.message }));
       return;
     }
+    if (url.pathname === "/api/login/forget" && req.method === "POST") {
+      req.resume();
+      forgetCreds().then(() => json(res, 200, snapshot()));
+      return;
+    }
+    if (url.pathname === "/api/autostart" && req.method === "POST") {
+      readBody(req).then(async (body) => {
+        const minutes = Number(body.minutes);
+        if (typeof body.enabled !== "boolean" || !Number.isFinite(minutes) || minutes <= 0 || minutes > 1440) return json(res, 400, { error: "Enter a number of minutes between 0.1 and 1440." });
+        autoStart.enabled = body.enabled;
+        autoStart.minutes = minutes;
+        log("info", autoStart.enabled ? `After a restart it will start by itself ${fmtDuration(Math.round(minutes * 60_000))} later (if it was running)` : "Starting by itself after a restart is off");
+        await saveLive();
+        json(res, 200, snapshot());
+      }).catch((err) => json(res, 400, { error: err.message }));
+      return;
+    }
     if (url.pathname === "/api/logout" && req.method === "POST") {
       req.resume();
+      runWanted = false;
+      clearAutoStart();
+      forgetCreds();
       paused = true;
       runNow = false;
       queueArmed = false;
@@ -1873,6 +2005,7 @@ function startServer(port) {
       session.user = "";
       session.at = null;
       session.cookies = {};
+      saveLive();
       saveSession().then(() => {
         log("info", "Logged out");
         wake();
@@ -1977,6 +2110,7 @@ async function main() {
   await mkdir(dirname(cfg.downloadme), { recursive: true }).catch(() => {});
   loadLive();
   loadSession();
+  loadCreds();
   if (cfg.port) startServer(cfg.port);
   log("info", `Nexus archivist ${VERSION}. library=${cfg.library} delay=${cfg.delay}ms query=${status.tags || "(none)"}`);
   log("info", `Files are named <id> <title>${cfg.tag ? ` [${cfg.tag}]` : ""}.cbz${cfg.tag ? "" : " (no tag: do not share this folder with another site's tool)"}`);
@@ -1990,6 +2124,11 @@ async function main() {
   if (skippedFilters.length) log("warn", `Ignored filters the site cannot search: ${[...new Set(skippedFilters)].join(", ")}`);
   log("info", "Stopped. Log in, set a search query, then press Start.");
   status.message = "Stopped. Log in, set a search query, then press Start.";
+  if (creds) {
+    log("info", `A login is remembered for ${creds.username}`);
+    if (!session.loggedIn) ensureLogin("after the restart").catch(() => {});
+  }
+  scheduleAutoStart();
   for (;;) {
     if (shuttingDown) break;
     if (paused && !runNow) {

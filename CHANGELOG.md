@@ -6,10 +6,16 @@ Every version is kept as its own image tag and GitHub Release, so you can go bac
 | Unraid Repository | Meaning |
 | --- | --- |
 | `ghcr.io/valigha/archivist:latest` | newest, may change |
-| `ghcr.io/valigha/archivist:0.9.2` | that version, frozen |
-| `ghcr.io/valigha/archivist:v0.9.2` | same image, `v` prefix |
+| `ghcr.io/valigha/archivist:0.9.3` | that version, frozen |
+| `ghcr.io/valigha/archivist:v0.9.3` | same image, `v` prefix |
 
 To roll back: Unraid → Docker → edit the container → set **Repository** to the older version tag → Apply.
+
+## 0.9.3
+
+- **Nexus: Remember my username and password** (tickbox in the Account box, off by default). When ticked, the login is saved in `credentials.json` in the config folder (plain text, mode 600) and used to log in again by itself after a restart and when the site ends the session. Log out or **Forget saved password** deletes it. A wrong saved password is tried once and not again for 10 minutes. Without the tick nothing changes: the password is not stored
+- **Nexus: starts by itself after a restart.** If it was running when the container stopped (backup, update), it starts again after 2 minutes. Setting on the Nexus page ("After a restart") or `NEXUS_AUTO_START_MINUTES` (0 = off). It stays stopped if you pressed Stop or Log out before, and it needs a remembered login or a valid session. Cancel on the page, Start, or Stop override the countdown
+- New template field `NEXUS_AUTO_START_MINUTES` (advanced). Folio is unchanged. Roll back to `0.9.2` if needed; `credentials.json` stays in the config folder until you Forget it
 
 ## 0.9.2
 
