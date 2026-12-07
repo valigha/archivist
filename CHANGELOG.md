@@ -6,10 +6,16 @@ Every version is kept as its own image tag and GitHub Release, so you can go bac
 | Unraid Repository | Meaning |
 | --- | --- |
 | `ghcr.io/valigha/archivist:latest` | newest, may change |
-| `ghcr.io/valigha/archivist:0.9.3` | that version, frozen |
-| `ghcr.io/valigha/archivist:v0.9.3` | same image, `v` prefix |
+| `ghcr.io/valigha/archivist:0.9.4` | that version, frozen |
+| `ghcr.io/valigha/archivist:v0.9.4` | same image, `v` prefix |
 
 To roll back: Unraid → Docker → edit the container → set **Repository** to the older version tag → Apply.
+
+## 0.9.4
+
+- **Nexus waits out a Cloudflare challenge instead of ending the cycle.** When the site answers with its "Just a moment" check (a 403/503 with `cf-mitigated: challenge`, or the check page itself), Nexus waits 20 minutes, then 40, 60 and so on up to 2 hours for each challenge in a row, and asks again for the same page. It does not skip the book or search page. A good answer starts the count over and logs `Cloudflare is no longer challenging this server`. Pause then Resume tries again now and restarts at 20 minutes; Stop cancels
+- **The log now says what Cloudflare sent**: whether it was a search page, a book page or a download, the HTTP status, the `cf-mitigated` header, the `cf-ray` id (useful if you ever contact the site) and whether the server was logged in. The dashboard shows the countdown with the reason
+- The archivist still cannot pass a challenge itself; this only waits for it to go away. Covers search pages, book pages and downloads. Folio is unchanged
 
 ## 0.9.3
 

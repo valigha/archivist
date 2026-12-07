@@ -288,10 +288,17 @@ function isOffline(err) {
 // 1 minute; Stop cancels it.
 async function offlineWait(tries, err, url) {
   const ms = tries * OFFLINE_STEP_MS;
-  log("warn", `No connection (${describeError(err)}) (${url}) - try ${tries}, trying again in ${fmtDuration(ms)}. Pause then Resume tries again now.`);
+  return await backoffWait(ms, "the internet or the site cannot be reached",
+    `No connection (${describeError(err)}) (${url}) - try ${tries}, trying again in ${fmtDuration(ms)}. Pause then Resume tries again now.`);
+}
+
+// Wait ms (counted down on the dashboard). Returns true if Pause then Resume cut it short;
+// Stop cancels it.
+async function backoffWait(ms, reason, logLine) {
+  log("warn", logLine);
   const myStop = stopEpoch;
   let resumed = false;
-  await retryPause(ms, "the internet or the site cannot be reached", async (n) => {
+  await retryPause(ms, reason, async (n) => {
     const end = Date.now() + n;
     while (Date.now() < end) {
       if (shuttingDown || stopEpoch !== myStop) throw new Cancelled("cancelled");
@@ -306,6 +313,33 @@ async function offlineWait(tries, err, url) {
     }
   });
   return resumed;
+}
+
+// ---- Cloudflare challenge pages. The archivist cannot pass one, so it waits and asks again
+// later, which often works once the site stops challenging this address. Each challenge in a
+// row adds 20 minutes to the wait (20, 40, 60 ... up to 2 hours); any good answer starts over.
+const CF_STEP_MS = Math.max(1, Number(process.env.CLOUDFLARE_WAIT_SECONDS) || 20 * 60) * 1000;
+const CF_MAX_MS = 6 * CF_STEP_MS;
+const CF_RE = /Just a moment|cf-browser-verification|challenge-platform/i;
+let cfStreak = 0;
+
+function cfIsChallenge(res, text) {
+  return /challenge/i.test(res.headers.get("cf-mitigated") || "") || CF_RE.test(text || "");
+}
+
+async function cfWait(res, url) {
+  cfStreak += 1;
+  const ms = Math.min(cfStreak * CF_STEP_MS, CF_MAX_MS);
+  const kind = /\/zip\//.test(url) ? "a download" : /\/view\//.test(url) ? "a book page" : "a search page";
+  const h = res.headers;
+  const info = [`HTTP ${res.status}`, h.get("cf-mitigated") && `cf-mitigated: ${h.get("cf-mitigated")}`, h.get("cf-ray") && `ray ${h.get("cf-ray")}`, session.loggedIn ? "logged in" : "not logged in"].filter(Boolean).join(", ");
+  const resumed = await backoffWait(ms, "Cloudflare is checking this server (challenge page)",
+    `Cloudflare challenge on ${kind} (${info}) - ${url}. Challenge ${cfStreak} in a row, trying again in ${fmtDuration(ms)}. Pause then Resume tries again now.`);
+  if (resumed) cfStreak = 0;
+}
+
+function cfCleared() {
+  if (cfStreak) { log("info", "Cloudflare is no longer challenging this server"); cfStreak = 0; }
 }
 
 function sleep(ms) {
@@ -784,6 +818,11 @@ async function http(url, { referer } = {}) {
       throw new Error(`${last} (${url})`);
     }
     absorbSession(res);
+    let peeked = null;
+    if (res.status === 403 || res.status === 503) {
+      peeked = await res.text();
+      if (cfIsChallenge(res, peeked)) { await cfWait(res, url); i--; continue; }
+    }
     if (res.status === 429 || res.status === 503 || res.status === 502) {
       const pause = Math.min(120_000, 4000 * 2 ** i);
       log("warn", `${res.status} ${url} — waiting ${Math.round(pause / 1000)}s`);
@@ -793,10 +832,9 @@ async function http(url, { referer } = {}) {
     }
     if (res.status === 403) throw new Error(`403 from ${url}. The site is refusing requests from this server (bot protection or a block).`);
     if (!res.ok) throw new Error(`HTTP ${res.status} ${url}`);
-    const text = await res.text();
-    if (/Just a moment|cf-browser-verification|challenge-platform/i.test(text)) {
-      throw new Error("Cloudflare is showing a challenge page to this server, which the archivist cannot pass.");
-    }
+    const text = peeked ?? await res.text();
+    if (cfIsChallenge(res, text)) { await cfWait(res, url); i--; continue; }
+    cfCleared();
     return text;
   }
   throw new Error(`gave up ${url} (${last})`);
@@ -1128,6 +1166,10 @@ async function httpFile(url, dest, { referer } = {}) {
       throw new Error(`${last} (${url})`);
     }
     absorbSession(res);
+    if (res.status === 503) {
+      const peek = (await res.text().catch(() => "")).slice(0, 4000);
+      if (cfIsChallenge(res, peek)) { await cfWait(res, url); continue; }
+    }
     if (res.status === 429 || res.status === 503 || res.status === 502) {
       await res.body?.cancel().catch(() => {});
       if (fail(String(res.status))) throw new Error(`gave up ${url} (${last})`);
@@ -1137,7 +1179,8 @@ async function httpFile(url, dest, { referer } = {}) {
       continue;
     }
     if (res.status === 401 || res.status === 403) {
-      await res.body?.cancel().catch(() => {});
+      const peek = (await res.text().catch(() => "")).slice(0, 4000);
+      if (cfIsChallenge(res, peek)) { await cfWait(res, url); continue; }
       throw new Error(`LOGIN REQUIRED: ${res.status} from ${url}. Your login may have expired, or the site is blocking this server. ${LOGIN_HELP}`);
     }
     if (res.status === 416 && got > 0) {
@@ -1153,12 +1196,11 @@ async function httpFile(url, dest, { referer } = {}) {
     const type = (res.headers.get("content-type") || "").toLowerCase();
     if (type.includes("text/html") || type.includes("json")) {
       const body = (await res.text()).slice(0, 4000);
-      if (/Just a moment|cf-browser-verification|challenge-platform/i.test(body)) {
-        throw new Error("Cloudflare is showing a challenge page for the zip download, which the archivist cannot pass.");
-      }
+      if (cfIsChallenge(res, body)) { await cfWait(res, url); continue; }
       throw new Error(`LOGIN REQUIRED: the site returned a web page instead of a zip, so your login has expired. ${LOGIN_HELP}`);
     }
 
+    cfCleared();
     let resuming = false;
     if (res.status === 206) {
       const cr = /^bytes (\d+)-\d+\/(\d+|\*)$/i.exec(res.headers.get("content-range") || "");
