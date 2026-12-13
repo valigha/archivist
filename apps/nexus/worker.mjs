@@ -359,12 +359,7 @@ function wake() {
 }
 
 function withSafety(query) {
-  const q = String(query || "").trim();
-  const plain = q.toLowerCase().replace(/"/g, "");
-  const extras = ["lolicon", "shotacon", "loli", "shota", "toddlercon"]
-    .filter((t) => !new RegExp(`-tag:${t}(\\s|$)`).test(plain))
-    .map((t) => `-tag:${t}`);
-  return [q, ...extras].filter(Boolean).join(" ");
+  return String(query || "").trim();
 }
 
 function log(level, msg) {
@@ -1468,14 +1463,14 @@ async function downloadGallery(id, have, opts = {}) {
   const view = await http(`${ORIGIN}/view/${id}`);
   const g = parseGallery(view, id);
   status.currentTitle = g.title;
-  if (g.unsafe) {
-    log("warn", `#${id} blocked tag`);
-    await blacklist(id);
-    status.blockedThisCycle += 1;
-    status.skippedThisCycle += 1;
-    pushEvent("blocked", { id, title: g.title });
-    return "blocked";
-  }
+//  if (g.unsafe) {
+//    log("warn", `#${id} blocked tag`);
+//    await blacklist(id);
+//    status.blockedThisCycle += 1;
+//    status.skippedThisCycle += 1;
+//    pushEvent("blocked", { id, title: g.title });
+//    return "blocked";
+//  }
   const filename = safeName(id, g.title);
   const destDir = libraryDir(id);
   await mkdir(destDir, { recursive: true });
