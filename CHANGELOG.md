@@ -6,10 +6,15 @@ Every version is kept as its own image tag and GitHub Release, so you can go bac
 | Unraid Repository | Meaning |
 | --- | --- |
 | `ghcr.io/valigha/archivist:latest` | newest, may change |
-| `ghcr.io/valigha/archivist:0.9.4` | that version, frozen |
-| `ghcr.io/valigha/archivist:v0.9.4` | same image, `v` prefix |
+| `ghcr.io/valigha/archivist:1.0.0` | that version, frozen |
+| `ghcr.io/valigha/archivist:v1.0.0` | same image, `v` prefix |
 
 To roll back: Unraid → Docker → edit the container → set **Repository** to the older version tag → Apply.
+
+## 1.0.0
+
+- First stable release. The code is the same as 0.9.4; only the version number changes. Roll back to `0.9.4` if needed
+- What 1.0 contains: one container with Folio and Nexus on tabs and one shared library with a counts box; Pause / Resume and a saved search page in both apps; the Nexus tag at the end of the file name (`<id> <title> [HN].cbz`); Tampermonkey scripts for both sites with the `LIBRARY_IMPORT_KEY` field; manual adds that override the blacklist (the tag safety check always stays on); Nexus waits for a lost connection (1, 2, 3 ... minutes) and for Cloudflare challenges (20, 40, 60 ... minutes, up to 2 hours); Nexus can remember the login and starts by itself after a restart
 
 ## 0.9.4
 
